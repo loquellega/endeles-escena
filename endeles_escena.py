@@ -38,6 +38,50 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Seguridad: cualquier página abierta en un navegador de esta computadora puede abrir un
+# WebSocket a ws://127.0.0.1. Solo se aceptan páginas de esta computadora (y de la red
+# local con --red), más las que se agreguen con --origen.
+ORIGENES_EXTRA = set()
+
+
+def _es_host_local(h, red=True):
+    import ipaddress
+    h = (h or "").strip("[]").lower()
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    if red and h.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    tailscale = ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10")
+    return ip.is_loopback or (red and (ip.is_private or ip.is_link_local or tailscale))
+
+
+def origen_confiable(origen, red=False):
+    if not origen:
+        return True                       # programas, no un navegador
+    if "*" in ORIGENES_EXTRA or origen in ORIGENES_EXTRA:
+        return True
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(origen)
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and _es_host_local(u.hostname, red)
+
+
+def origen_de(ws):
+    req = getattr(ws, "request", None)
+    h = getattr(req, "headers", None) or getattr(ws, "request_headers", None) or {}
+    try:
+        return h.get("Origin")
+    except Exception:
+        return None
+
+
 def carpeta_programa() -> Path:
     """Junto al .exe (o al script): ahí puede ir un montaje.json propio."""
     return Path(sys.executable).parent if CONGELADO else Path(__file__).parent
@@ -69,8 +113,9 @@ def es_evento(addr):
 # OSC → bosque: el mismo formato que el relevo de Alquimia EEG OSC ({seq, t, d, ev})
 # ---------------------------------------------------------------------------
 class Relevo:
-    def __init__(self, hz=30):
+    def __init__(self, hz=30, red=False):
         self.hz = hz
+        self.red = red
         self.clientes = set()
         self.estado = {}
         self.d = {}
@@ -111,6 +156,11 @@ class Relevo:
             await asyncio.sleep(1.0 / self.hz)
 
     async def cliente(self, ws):
+        origen = origen_de(ws)
+        if not origen_confiable(origen, self.red):
+            log(f"rechazada una página de {origen} (agrega --origen {origen} si es tuya)")
+            await ws.close(1008, "origen no permitido")
+            return
         self.clientes.add(ws)
         log("bosque conectado")
         try:
@@ -209,15 +259,18 @@ def main():
     ap.add_argument("--sin-sonido", action="store_true", help="arranca en silencio")
     ap.add_argument("--simular", action="store_true", help="datos de casco simulados dentro del bosque")
     ap.add_argument("--red", action="store_true", help="aceptar páginas de otras computadoras de la red local")
+    ap.add_argument("--origen", action="append", default=[], metavar="URL",
+                    help="otra página que puede conectarse al bosque (p. ej. https://hectorcruz.com.mx); '*' = cualquiera")
     ap.add_argument("--calibracion", type=float, default=45, help="segundos para medir la firma de cada persona (45)")
     ap.add_argument("--prueba", type=float, default=0, help=argparse.SUPPRESS)
     args = ap.parse_args()
+    ORIGENES_EXTRA.update(o.rstrip("/") for o in args.origen)
 
     log(f"Endeles Escena v{VERSION} · Ctrl+C o cerrar la ventana para salir.")
     if not (carpeta_web() / "escena.html").exists():
         sys.exit("Falta web/escena.html: constrúyelo con  python construir.py --endeles RUTA_A_ENDELES")
     servidor_web(args)
-    relevo = Relevo()
+    relevo = Relevo(red=args.red)
     listo = threading.Event()
 
     def hilo():
